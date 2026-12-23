@@ -4,10 +4,10 @@ import { Doc, toRow } from "../models/db";
 import Driver from "../models/Driver";
 import Farmer from "../models/Farmer";
 import Merchant from "../models/Merchant";
-import { ERROR_CODES, ErrorCode } from "../utils/errorResponse";
+import { ERROR_CODES } from "../utils/errorResponse";
 import { generateToken } from "../utils/jwt";
 import { matchPassword } from "../utils/password";
-import { verifyFirebaseIdToken } from "./firebase.service";
+import { type ConfirmResult, confirmFreshSignIn, refused } from "./firebase.service";
 import type { PasswordReset } from "./passwordReset.service";
 import {
   PROFILE_STATUS,
@@ -133,6 +133,12 @@ export interface PartnerProfile {
   /** Farmers only: their total land (absent until they enter it), in `landUnit`. */
   landSize?: number;
   landUnit?: string;
+  /**
+   * Whether the account has a password, so the app knows to ask for it before
+   * deleting the account (otherwise a fresh phone or Google sign-in). Only on
+   * reads that loaded the hash (`withPassword`).
+   */
+  hasPassword?: boolean;
 }
 
 /** An active account whose profile has been approved may trade. */
@@ -156,6 +162,7 @@ export const toPartnerProfile = (partner: PartnerRow): PartnerProfile => ({
   reviewNote: partner.reviewNote ?? undefined,
   canOperate: canOperate(partner),
   ...(partner.businessTypes ? { businessTypes: partner.businessTypes } : {}),
+  ...(partner.password !== undefined ? { hasPassword: Boolean(partner.password) } : {}),
   ...(partner.landUnit !== undefined
     ? {
         landUnit: partner.landUnit,
@@ -164,31 +171,13 @@ export const toPartnerProfile = (partner: PartnerRow): PartnerProfile => ({
     : {}),
 });
 
-/** A Firebase sign-in older than this no longer proves who is at the device. */
-const FRESH_SIGN_IN_SECONDS = 5 * 60;
-
-export type ConfirmResult =
-  | { ok: true }
-  | { ok: false; status: number; message: string; code: ErrorCode };
-
-const refused = (status: number, message: string, code: ErrorCode): ConfirmResult => ({
-  ok: false,
-  status,
-  message,
-  code,
-});
-
 /**
  * Proves the person using a partner's session is that partner, before an
  * action that can't be undone. Either proof will do:
  *
  * - `password`: the account's own password (email sign-up);
  * - `idToken`: a Firebase ID token from a phone-OTP or Google sign-in to the
- *   same Firebase account, made in the last few minutes. The age check is
- *   the point: the Firebase SDK can mint a token from an old sign-in without
- *   asking anything, and that proves nothing.
- *
- * Wrong proof is a 403, not a 401: the session itself is still good.
+ *   same Firebase account, made in the last few minutes (`confirmFreshSignIn`).
  */
 export const confirmPartner = async (
   repo: PartnerRepo,
@@ -205,20 +194,7 @@ export const confirmPartner = async (
   }
 
   if (typeof idToken === "string" && idToken !== "") {
-    const verified = await verifyFirebaseIdToken(idToken);
-    if (!verified.ok) {
-      return verified.status === 503
-        ? verified
-        : refused(403, "That code could not be verified. Try again.", ERROR_CODES.INVALID_CREDENTIALS);
-    }
-    const { uid, auth_time } = verified.decoded;
-    if (!partner.firebaseUid || uid !== partner.firebaseUid) {
-      return refused(403, "That sign-in is for a different account", ERROR_CODES.INVALID_CREDENTIALS);
-    }
-    if (Date.now() / 1000 - auth_time > FRESH_SIGN_IN_SECONDS) {
-      return refused(403, "That sign-in is too old. Verify again.", ERROR_CODES.INVALID_CREDENTIALS);
-    }
-    return { ok: true };
+    return confirmFreshSignIn(idToken, partner.firebaseUid);
   }
 
   return refused(

@@ -5,6 +5,8 @@ import { authOf } from "../middleware/authmiddleware";
 import * as catalog from "../services/catalog.service";
 import * as listings from "../services/listing.service";
 import { AuthedRequest } from "../types/auth.types";
+import { MERCHANT_TYPE_VALUES, parseMerchantTypes } from "../types/merchant.types";
+import ErrorResponse from "../utils/errorResponse";
 import { parseRequest } from "../utils/parseRequest";
 import {
   createProductSchema,
@@ -35,6 +37,42 @@ export const browseCatalogue = asyncHandler(async (req: AuthedRequest, res: Resp
   const { query } = parseRequest(req, { query: listProductsQuery });
   const { products, page } = await listings.browseCatalogue(authOf(req).id, query);
   res.status(200).json({ success: true, count: products.length, data: products, meta: page });
+});
+
+/**
+ * @desc    The aisles this shop may pick products from, with how many are on sale in each
+ * @route   GET /api/products/merchant/categories
+ * @access  Approved Merchant
+ */
+export const listShopCategories = asyncHandler(async (req: AuthedRequest, res: Response) => {
+  const categories = await listings.listShopCategories(authOf(req).id);
+  res.status(200).json({ success: true, count: categories.length, data: categories });
+});
+
+/**
+ * @desc    Change what kind of business the shop is: add a type it took on, or drop one picked by mistake
+ * @route   PUT /api/merchants/me/business-types
+ * @body    { businessTypes: string[] } (at least one)
+ * @access  Merchant (a held one too, to fix a signup mistake)
+ *
+ * Listings in aisles the new types don't open are switched off, not deleted.
+ * 409 when dropping Restaurant while the shop still has an open kitchen.
+ */
+export const changeBusinessTypes = asyncHandler(async (req: AuthedRequest, res: Response) => {
+  const types = parseMerchantTypes(req.body?.businessTypes);
+  if (!types) {
+    throw ErrorResponse.validation(
+      `Pick at least one business type: ${MERCHANT_TYPE_VALUES.join(", ")}`,
+    );
+  }
+  const change = await listings.changeBusinessTypes(authOf(req).id, types);
+  res.status(200).json({
+    success: true,
+    message: change.hiddenListings
+      ? `Saved. ${change.hiddenListings} product${change.hiddenListings === 1 ? "" : "s"} your shop can no longer sell ${change.hiddenListings === 1 ? "was" : "were"} hidden.`
+      : "Saved",
+    data: change,
+  });
 });
 
 /**

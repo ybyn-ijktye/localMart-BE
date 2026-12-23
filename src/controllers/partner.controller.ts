@@ -26,6 +26,7 @@ import {
   resetSentTooRecently,
   sendResetCodeEmail,
 } from "../services/passwordReset.service";
+import { consumeSignupCode, sendSignupCode } from "../services/emailVerification.service";
 import { hashPassword, matchPassword } from "../utils/password";
 import {
   AUTH_PROVIDERS,
@@ -53,12 +54,85 @@ export interface SignupExtras {
   fromBody(body: Record<string, unknown>): { data: Record<string, unknown> } | { error: string };
 }
 
+const PHONE_REQUIRED = "Verify your phone number with the OTP first";
+
+/**
+ * Checks a Firebase phone-OTP token and returns the number it proves (10
+ * digits) and its Firebase uid. The typed number, if any, must be the same,
+ * and no `repo` account may already hold it. Only the decoded token proves the number.
+ */
+const provePhone = async (
+  repo: PartnerRepo,
+  label: string,
+  phoneIdToken: unknown,
+  typed: unknown,
+): Promise<{ phone: string; uid: string }> => {
+  const verified = await verifyFirebaseIdToken(String(phoneIdToken));
+  if (!verified.ok) {
+    logger.info(`Failed ${label} sign-up: phone token rejected`);
+    // A 400, not the token's own 401: the caller's session (if any) is fine, only the phone proof isn't.
+    if (verified.status === 503) throw new ErrorResponse(verified.message, verified.status, verified.code);
+    throw ErrorResponse.validation("Your phone verification has expired. Tap Verify again and enter a new OTP.");
+  }
+  const { uid, phone_number } = verified.decoded;
+  if (!phone_number) {
+    throw ErrorResponse.validation("A verified phone number is required");
+  }
+  const phone = phone_number.replace(/\D/g, "").slice(-10);
+  if (typed && String(typed).trim() !== phone) {
+    throw ErrorResponse.validation("The verified phone number does not match the one entered");
+  }
+  if ((await repo.findByFirebaseUid(uid)) ?? (await repo.findByVerifiedPhone(phone))) {
+    throw ErrorResponse.conflict(
+      `A ${label.toLowerCase()} with this phone number already exists. Sign in with a text-message code.`,
+    );
+  }
+  return { phone, uid };
+};
+
 export const createPartnerController = (
   repo: PartnerRepo,
   label: string,
   role: Role,
   extras?: SignupExtras,
+  /**
+   * `verifyEmail`: an email sign-up must bring the code emailed to the address
+   * (`POST /register/email-code`), so nobody registers with someone else's inbox.
+   * `verifyPhone`: a new account (email or Google) must bring a Firebase
+   * phone-OTP token for its number (`phoneIdToken`), so the number is proved,
+   * not just typed. A phone sign-up proves it already.
+   */
+  { verifyEmail = false, verifyPhone = false }: { verifyEmail?: boolean; verifyPhone?: boolean } = {},
 ) => ({
+  /** Whether the router mounts `POST /register/email-code`. */
+  verifiesEmail: verifyEmail,
+
+  /**
+   * @desc    Email a six-digit code to the address a partner is signing up with
+   * @route   POST /register/email-code
+   * @body    { email }
+   * @access  Public
+   *
+   * 409 when the address already has an account (sign-up says so anyway),
+   * 429 within a minute of the last code.
+   */
+  sendSignupCode: asyncHandler(async (req: Request, res: Response) => {
+    const email = String(req.body?.email ?? "").toLowerCase().trim();
+    if (email.length > 254 || !EMAIL_PATTERN.test(email)) {
+      throw ErrorResponse.validation("Please add a valid email");
+    }
+    if (!resendConfigured()) {
+      throw ErrorResponse.unavailable("Email sign-up isn't set up yet. Sign up with a phone OTP or Google.");
+    }
+    if (await repo.findByEmail(email)) {
+      throw ErrorResponse.conflict(`A ${label.toLowerCase()} with this email already exists. Sign in instead.`);
+    }
+
+    await sendSignupCode(role, email);
+    logger.info(`${label} sign-up code sent to ${email}`);
+    res.status(200).json({ success: true, message: `We sent a 6-digit code to ${email}` });
+  }),
+
   /**
    * @desc    Register a partner. The profile starts held. With `phoneIdToken`
    *          (a Firebase phone-OTP ID token for the number typed) the phone is
@@ -67,7 +141,7 @@ export const createPartnerController = (
    * @access  Public
    */
   register: asyncHandler(async (req: Request, res: Response) => {
-    const { name, email, password, phoneNumber, phoneIdToken } = req.body;
+    const { name, email, password, phoneNumber, phoneIdToken, emailCode } = req.body;
 
     if (!name || !email || !password) {
       throw ErrorResponse.validation("Name, email and password are required");
@@ -108,29 +182,17 @@ export const createPartnerController = (
       throw ErrorResponse.validation(extra.error);
     }
 
-    // Only the decoded token proves the number; the typed one must match it.
-    let verifiedPhone: { phone: string; uid: string } | undefined;
-    if (phoneIdToken) {
-      const verified = await verifyFirebaseIdToken(String(phoneIdToken));
-      if (!verified.ok) {
-        logger.info(`Failed ${label} registration: phone token rejected`);
-        throw new ErrorResponse(verified.message, verified.status, verified.code);
-      }
-      const { uid, phone_number } = verified.decoded;
-      if (!phone_number) {
-        throw ErrorResponse.validation("A verified phone number is required");
-      }
-      const phone = phone_number.replace(/\D/g, "").slice(-10);
-      if (phoneNumber && String(phoneNumber).trim() !== phone) {
-        throw ErrorResponse.validation("The verified phone number does not match the one entered");
-      }
-      if ((await repo.findByFirebaseUid(uid)) ?? (await repo.findByVerifiedPhone(phone))) {
-        throw ErrorResponse.conflict(
-          `A ${label.toLowerCase()} with this phone number already exists. Sign in with a text-message code.`,
-        );
-      }
-      verifiedPhone = { phone, uid };
+    if (verifyEmail && !/^\d{6}$/.test(String(emailCode ?? "").trim())) {
+      throw ErrorResponse.validation("Enter the 6-digit code we emailed you");
     }
+
+    if (verifyPhone && !phoneIdToken) {
+      throw ErrorResponse.validation(PHONE_REQUIRED);
+    }
+    const verifiedPhone = phoneIdToken ? await provePhone(repo, label, phoneIdToken, phoneNumber) : undefined;
+
+    // Last check before the account exists, so a refusal above doesn't use the code up.
+    if (verifyEmail) await consumeSignupCode(role, normalisedEmail, String(emailCode).trim());
 
     // profileStatus is never taken from the body — a registration that could
     // set it to "approved" would hand out an unreviewed partner.
@@ -224,7 +286,7 @@ export const createPartnerController = (
    * @access  Public
    */
   loginWithGoogle: asyncHandler(async (req: Request, res: Response) => {
-    const { idToken, phoneNumber } = req.body;
+    const { idToken, phoneNumber, phoneIdToken } = req.body;
 
     if (!idToken) {
       throw ErrorResponse.validation("idToken is required");
@@ -264,6 +326,12 @@ export const createPartnerController = (
       throw ErrorResponse.validation(extra.error);
     }
 
+    // Google proves the email; a new account proves its phone too. A returning one already exists.
+    if (!existing && verifyPhone && !phoneIdToken) {
+      throw ErrorResponse.validation(PHONE_REQUIRED);
+    }
+    const verifiedPhone = !existing && phoneIdToken ? await provePhone(repo, label, phoneIdToken, phoneNumber) : undefined;
+
     const isNew = !existing;
     const partner = existing
       ? await repo.update(existing.id, {
@@ -273,7 +341,8 @@ export const createPartnerController = (
       : await repo.create({
           name: name || email.split("@")[0],
           email,
-          phoneNumber: phoneNumber ? String(phoneNumber).trim() : undefined,
+          phoneNumber: verifiedPhone?.phone ?? (phoneNumber ? String(phoneNumber).trim() : undefined),
+          ...(verifiedPhone ? { phoneVerified: true } : {}),
           firebaseUid: uid,
           provider: AUTH_PROVIDERS.GOOGLE,
           profileStatus: PROFILE_STATUS.PENDING_DOCUMENTS,
@@ -479,7 +548,8 @@ export const createPartnerController = (
    * @access  Merchant | Driver
    */
   getProfile: asyncHandler(async (req: AuthedRequest, res: Response) => {
-    const partner = await repo.findById(String(req.auth?.id));
+    // With the hash, so the profile can say whether there is a password (never the hash itself).
+    const partner = await repo.findById(String(req.auth?.id), true);
 
     if (!partner) {
       throw ErrorResponse.notFound(`${label} not found`);

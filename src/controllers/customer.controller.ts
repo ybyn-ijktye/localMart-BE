@@ -9,7 +9,7 @@ import { checkFix, type PositionFix } from "../utils/geo";
 import logger from "../utils/logger";
 import { parseRequest } from "../utils/parseRequest";
 import ErrorResponse, { ERROR_CODES } from "../utils/errorResponse";
-import { deleteFirebaseUser, verifyFirebaseIdToken } from "../services/firebase.service";
+import { confirmFreshSignIn, deleteFirebaseUser, verifyFirebaseIdToken } from "../services/firebase.service";
 import {
   deleteCustomerAccount,
   signCustomerToken,
@@ -277,9 +277,18 @@ export const pinAddress = asyncHandler(
   },
 );
 
+/** Customers have no password, so deleting the account takes a fresh phone OTP. */
+const deleteAccountBody = z.object({
+  idToken: z
+    .string({ error: "Verify with a code sent to your phone" })
+    .min(1, "Verify with a code sent to your phone"),
+});
+
 /**
- * @desc    Delete the signed-in customer's account and personal data
+ * @desc    Delete the signed-in customer's account and personal data, once
+ *          they prove it's them with a fresh phone-OTP sign-in token
  * @route   DELETE /api/customers/me
+ * @body    { idToken }
  * @access  Customer
  *
  * 409 while an order is still in progress. Order and payment records stay,
@@ -287,7 +296,18 @@ export const pinAddress = asyncHandler(
  */
 export const deleteCustomerProfile = asyncHandler(
   async (req: AuthedRequest, res: Response) => {
+    const { body } = parseRequest(req, { body: deleteAccountBody });
     const customerId = String(req.auth?.id);
+
+    const customer = await findCustomer({ _id: customerId });
+    if (!customer) {
+      throw ErrorResponse.notFound("Customer not found");
+    }
+    const confirmed = await confirmFreshSignIn(body.idToken, customer.firebaseUid);
+    if (!confirmed.ok) {
+      throw new ErrorResponse(confirmed.message, confirmed.status, confirmed.code);
+    }
+
     const firebaseUid = await deleteCustomerAccount(customerId);
     await deleteFirebaseUser(firebaseUid);
 

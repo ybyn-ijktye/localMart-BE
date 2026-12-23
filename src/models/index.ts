@@ -6,6 +6,7 @@ import CartItem from "./CartItem";
 import Counter from "./Counter";
 import Customer from "./Customer";
 import DeviceToken from "./DeviceToken";
+import EmailVerification from "./EmailVerification";
 import Driver from "./Driver";
 import FavouriteShop from "./FavouriteShop";
 import Farmer from "./Farmer";
@@ -48,6 +49,7 @@ export const MODELS = [
   Farmer,
   FarmerCrop,
   DeviceToken,
+  EmailVerification,
   Product,
   Listing,
   Restaurant,

@@ -19,6 +19,7 @@ import {
   adjustMyStock,
   browseCatalogue,
   listMyProposals,
+  listShopCategories,
   listMyStock,
   proposeProduct,
   removeMyListing,
@@ -70,6 +71,7 @@ router.get("/admin/proposals", ...adminOnly, listProposals);
 router.patch("/:productId/approval", ...adminOnly, reviewProduct);
 
 router.get("/merchant/catalog", ...approvedMerchant, browseCatalogue);
+router.get("/merchant/categories", ...approvedMerchant, listShopCategories);
 
 router.get("/merchant/stock", ...approvedMerchant, listMyStock);
 router.post("/merchant/stock/:productId", ...approvedMerchant, selectProduct);

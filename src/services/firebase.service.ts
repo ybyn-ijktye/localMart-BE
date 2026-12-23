@@ -48,6 +48,49 @@ export const verifyFirebaseIdToken = async (
   }
 };
 
+/** A Firebase sign-in older than this no longer proves who is at the device. */
+const FRESH_SIGN_IN_SECONDS = 5 * 60;
+
+/** Whether an action that can't be undone may go ahead, and if not, the reply to give. */
+export type ConfirmResult =
+  | { ok: true }
+  | { ok: false; status: number; message: string; code: ErrorCode };
+
+export const refused = (status: number, message: string, code: ErrorCode): ConfirmResult => ({
+  ok: false,
+  status,
+  message,
+  code,
+});
+
+/**
+ * Checks that `idToken` comes from a phone-OTP or Google sign-in to the
+ * Firebase account `firebaseUid`, made in the last few minutes. The age check
+ * is the point: the Firebase SDK can mint a token from an old sign-in without
+ * asking anything, and that proves nothing.
+ *
+ * Wrong proof is a 403, not a 401: the session itself is still good.
+ */
+export const confirmFreshSignIn = async (
+  idToken: string,
+  firebaseUid: string | null,
+): Promise<ConfirmResult> => {
+  const verified = await verifyFirebaseIdToken(idToken);
+  if (!verified.ok) {
+    return verified.status === 503
+      ? verified
+      : refused(403, "That code could not be verified. Try again.", ERROR_CODES.INVALID_CREDENTIALS);
+  }
+  const { uid, auth_time } = verified.decoded;
+  if (!firebaseUid || uid !== firebaseUid) {
+    return refused(403, "That sign-in is for a different account", ERROR_CODES.INVALID_CREDENTIALS);
+  }
+  if (Date.now() / 1000 - auth_time > FRESH_SIGN_IN_SECONDS) {
+    return refused(403, "That sign-in is too old. Verify again.", ERROR_CODES.INVALID_CREDENTIALS);
+  }
+  return { ok: true };
+};
+
 /**
  * Removes the phone sign-in itself. Best effort: the customer's data is
  * already gone, and a failure here only leaves an unused Firebase user, which

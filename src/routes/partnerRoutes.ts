@@ -27,6 +27,8 @@ export const createPartnerRouter = (
   const router = express.Router();
 
   // Public
+  // A kind that verifies email sends the code here first; /register then needs it.
+  if (controller.verifiesEmail) router.post("/register/email-code", controller.sendSignupCode);
   router.post("/register", controller.register);
   router.post("/login", controller.login);
   router.post("/auth/google", controller.loginWithGoogle);

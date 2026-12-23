@@ -22,6 +22,8 @@ export const merchantController = createPartnerController(
           };
     },
   },
+  // A new account proves its inbox (an emailed code) and its number (a phone OTP).
+  { verifyEmail: true, verifyPhone: true },
 );
 
 export default merchantController;

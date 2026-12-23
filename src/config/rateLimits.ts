@@ -90,6 +90,8 @@ export const heartbeatLimiter: RequestHandler = build(
 
 /** Routes that take a password, a code or a Firebase token to sign someone in. */
 const CREDENTIAL_ROUTE = /^\/(login|register|auth(\/|$)|password(\/|$))/;
+/** Deleting the account takes the password (or a fresh OTP), so it is guessed at like a login. */
+const ACCOUNT_ROUTE = /^\/me\/?$/;
 const HEARTBEAT_ROUTE = /^\/me\/heartbeat\/?$/;
 
 /**
@@ -97,7 +99,9 @@ const HEARTBEAT_ROUTE = /^\/me\/heartbeat\/?$/;
  * per IP and strict, heartbeats in their own bucket, everything else per signed-in user.
  */
 export const actorRateLimit: RequestHandler = (req: Request, res: Response, next: NextFunction) => {
-  if (CREDENTIAL_ROUTE.test(req.path)) return credentials(req, res, next);
+  if (CREDENTIAL_ROUTE.test(req.path) || (req.method === "DELETE" && ACCOUNT_ROUTE.test(req.path))) {
+    return credentials(req, res, next);
+  }
   if (HEARTBEAT_ROUTE.test(req.path)) return next();
   return (identityOf(req).signedIn ? signedIn : anonymous)(req, res, next);
 };

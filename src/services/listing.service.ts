@@ -1,7 +1,8 @@
-import { Db, Doc, toRow } from "../models/db";
+import { Db, Doc, toRow, transaction } from "../models/db";
 import Listing, { type IListing, type ListingVariant } from "../models/Listing";
 import Merchant from "../models/Merchant";
 import Product, { type IProduct } from "../models/Product";
+import Restaurant from "../models/Restaurant";
 import {
   ApprovalStatus,
   CategorySlug,
@@ -12,10 +13,11 @@ import {
   allowedCategories,
   canListCategory,
   knownMerchantTypes,
+  canRunKitchen,
   MERCHANT_TYPES,
   type MerchantType,
 } from "../types/merchant.types";
-import { customCategorySlugs } from "./category.service";
+import { type CategoryDto, customCategorySlugs, listCategories } from "./category.service";
 import { PageMeta, pageMeta } from "../utils/apiResponse";
 import ErrorResponse from "../utils/errorResponse";
 import logger from "../utils/logger";
@@ -25,7 +27,13 @@ import type {
   SelectListingInput,
   UpdateListingInput,
 } from "../validators/listing.validator";
-import { findActiveProduct, findProductPage, ProductDto, toProductDto } from "./product.service";
+import {
+  countProductsOnSale,
+  findActiveProduct,
+  findProductPage,
+  ProductDto,
+  toProductDto,
+} from "./product.service";
 
 // ---- Queries ----
 
@@ -446,6 +454,21 @@ export const browseCatalogue = async (
   };
 };
 
+/** An aisle the shop may list in, with how many products it has on sale. */
+export type ShopCategoryDto = CategoryDto & { productCount: number };
+
+/**
+ * The aisles this shop may pick products from, in the catalogue's order, so
+ * the app can offer every one of them rather than a fixed list. An aisle with
+ * nothing on sale yet is still listed (with 0), so the shop can see it exists.
+ */
+export const listShopCategories = async (merchantId: string): Promise<ShopCategoryDto[]> => {
+  const allowed = new Set(await shopCategories(knownMerchantTypes(await findBusinessTypes(merchantId))));
+  const categories = (await listCategories()).filter((c) => allowed.has(c.slug));
+  const counts = await countProductsOnSale(categories.map((c) => c.slug));
+  return categories.map((c) => ({ ...c, productCount: counts.get(c.slug) ?? 0 }));
+};
+
 /** Everything this shop sells, on or off, with its own price and stock. */
 export const listMyStock = async (merchantId: string): Promise<ListingDto[]> =>
   (await findMerchantListings(merchantId)).map(toListingDto);
@@ -487,6 +510,8 @@ export const updateMyListing = async (
 ): Promise<ListingDto> => {
   const listing = await findMine(merchantId, productId);
   const { isActive, ...offerInput } = input;
+  // A listing hidden because the shop dropped the business type for its aisle stays off until it's back.
+  if (isActive === true && !listing.isActive) await assertMayList(merchantId, listing.product.category);
   const { offer, sizes } = toOfferColumns(listing.product, offerInput, "update");
 
   const updated = await updateListing(
@@ -531,4 +556,63 @@ export const removeMyListing = async (
   await removeListing(listing.id);
   logger.info(`Merchant ${merchantId} stopped selling ${productId}`);
   return { id: productId, listed: false };
+};
+
+/** What changed when a shop changed its business types. */
+export interface BusinessTypesChange {
+  businessTypes: MerchantType[];
+  /** Listings switched off because their aisle is no longer open to the shop. */
+  hiddenListings: number;
+}
+
+/**
+ * The shop says what kind of business it is again: adds a type it took on
+ * (a meat shop that now sells groceries) or drops one picked by mistake.
+ * Listings in an aisle the new types don't open are switched off, not
+ * deleted, so adding the type back and switching them on restores them with
+ * their prices. Dropping "restaurant" is refused while the shop still runs a
+ * kitchen, which only an admin can close.
+ */
+export const changeBusinessTypes = async (
+  merchantId: string,
+  types: MerchantType[],
+): Promise<BusinessTypesChange> => {
+  // Read outside the transaction: custom categories aren't written here.
+  const allowed = await shopCategories(types);
+
+  return transaction(async (tx) => {
+    if (!canRunKitchen(types)) {
+      const kitchen = await Restaurant.exists({ merchantId, isActive: true }).session(tx);
+      if (kitchen) {
+        throw ErrorResponse.invalidState(
+          "Your kitchen is still open on Local Mart. Ask Local Mart to close it before removing Restaurant.",
+        );
+      }
+    }
+
+    await Merchant.updateOne({ _id: merchantId }, { $set: { businessTypes: types } }, { session: tx }).orFail(
+      () => ErrorResponse.notFound("Merchant not found"),
+    );
+
+    const live = await Listing.find(
+      { merchantId, isActive: true },
+      { productRef: 1 },
+      { session: tx },
+    ).lean<Pick<Doc<IListing>, "_id" | "productRef">[]>();
+    const outside = live.length
+      ? new Set(
+          await Product.distinct("_id", {
+            _id: { $in: live.map((l) => l.productRef) },
+            category: { $nin: allowed },
+          }).session(tx),
+        )
+      : new Set<string>();
+    const hide = live.filter((l) => outside.has(l.productRef)).map((l) => l._id);
+    if (hide.length) {
+      await Listing.updateMany({ _id: { $in: hide } }, { $set: { isActive: false } }, { session: tx });
+    }
+
+    logger.info(`Merchant ${merchantId} business types: ${types.join(", ")} (${hide.length} listings hidden)`);
+    return { businessTypes: types, hiddenListings: hide.length };
+  });
 };

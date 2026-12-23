@@ -1,5 +1,6 @@
 import merchantController from "../../controllers/merchant.controller";
 import { deleteMerchantProfile } from "../../controllers/partnerAccount.controller";
+import { changeBusinessTypes } from "../../controllers/merchantCatalog.controller";
 import { shopPhotoUpload } from "../../config/multerConfig";
 import {
   getShop,
@@ -28,6 +29,8 @@ const router = createPartnerRouter(merchantController, ROLES.MERCHANT, { passwor
 router.delete("/me", protect, authorize(ROLES.MERCHANT), deleteMerchantProfile);
 
 router.get("/me/shop", protect, authorize(ROLES.MERCHANT), getShop);
+// Open to a held merchant too, so a type picked by mistake at signup can be fixed before review.
+router.put("/me/business-types", protect, authorize(ROLES.MERCHANT), changeBusinessTypes);
 
 const approvedMerchant = [protect, authorize(ROLES.MERCHANT), requireApprovedProfile];
 router.patch("/me/shop", ...approvedMerchant, setShopOpen);

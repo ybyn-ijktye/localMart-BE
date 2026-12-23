@@ -76,6 +76,7 @@ export const makeCustomer = async () => {
   });
   return {
     id: customer._id,
+    firebaseUid: customer.firebaseUid,
     addressId: address._id,
     token: generateToken({ id: customer._id, role: ROLES.CUSTOMER }),
   };

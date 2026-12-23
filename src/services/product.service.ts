@@ -205,6 +205,16 @@ export const findProductPage = async (
 export const countActiveProducts = async (filter: Pick<ProductFilter, "inStock"> = {}): Promise<number> =>
   Product.countDocuments(await activeFilter(filter));
 
+/** How many products are on sale in each of these categories. A category with none is absent. */
+export const countProductsOnSale = async (categories: string[]): Promise<Map<string, number>> => {
+  if (categories.length === 0) return new Map();
+  const rows = await Product.aggregate<{ _id: string; n: number }>([
+    { $match: { ...ON_SALE, category: { $in: categories } } },
+    { $group: { _id: "$category", n: { $sum: 1 } } },
+  ]);
+  return new Map(rows.map((r) => [r._id, r.n]));
+};
+
 /** True if anyone (Local Mart or a shop) has stock of any product on sale. */
 export const hasAnyStock = async (db?: Db): Promise<boolean> =>
   (await Product.exists({ ...ON_SALE, ...(await inStockFilter(db)) }).session(db ?? null)) !== null;
